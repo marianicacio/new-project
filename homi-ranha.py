@@ -116,7 +116,7 @@ async def buscar_catabagulho(
     searches by CEP and extracts the Cata-Bagulho schedule row.
 
     Returns a dict like:
-        {"dias": [3], "horario": "07:00 - 15:00"}
+        {"dias": [3], "horario": "07:00 - 15:00", "proximo": {"dia": 3, "nome": "Quarta-feira"}}
     or an empty dict {} if not found / on error.
 
     Strategy
@@ -146,7 +146,7 @@ async def buscar_catabagulho(
 
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout * 1000))
-        await page.wait_for_timeout(1500)          # JS apps need render time
+        await page.wait_for_timeout(2000)          # JS apps need render time
 
         # ── Accept cookie banners if present ──────────────────────────────
         for sel in ['button:has-text("Aceitar")', 'button:has-text("OK")',
@@ -160,18 +160,30 @@ async def buscar_catabagulho(
             except Exception:
                 pass
 
+        # ── Se houver iframe, tenta navegar dentro dele ───────────────────
+        frames = page.frames
+        target_frame = page
+        for frame in frames:
+            frame_url = frame.url
+            if frame_url and ("saclimpeza2" in frame_url or "mapa" in frame_url):
+                # Usa page principal mesmo — saclimpeza2 renderiza direto
+                break
+
         # ── Find the search input ─────────────────────────────────────────
         input_selectors = [
             'input[placeholder*="CEP" i]',
+            'input[placeholder*="cep" i]',
             'input[placeholder*="endere" i]',
             'input[placeholder*="rua" i]',
+            'input[placeholder*="busca" i]',
+            'input[placeholder*="pesqui" i]',
             'input[type="text"]',
             'input[type="search"]',
         ]
         inp = None
         for sel in input_selectors:
             try:
-                loc = page.locator(sel).first
+                loc = target_frame.locator(sel).first
                 await loc.wait_for(state="visible", timeout=2000)
                 inp = loc
                 break
@@ -181,25 +193,47 @@ async def buscar_catabagulho(
         if inp is None:
             return {}
 
-        # Try full CEP first; fall back to first 5 digits if no results
-        for query in [cep, cep[:5]]:
+        # Tenta CEP completo; fallback para 5 primeiros dígitos
+        for query in [cep.replace("-", ""), cep, cep[:5]]:
             await inp.triple_click()
+            await page.wait_for_timeout(200)
             await inp.fill(query)
+            await page.wait_for_timeout(300)
             await inp.press("Enter")
 
-            # Wait for results or "not found" signal
+            # Tenta também clicar em botão de busca se houver
+            for btn_sel in [
+                'button[type="submit"]',
+                'button:has-text("Buscar")',
+                'button:has-text("Pesquisar")',
+                'button:has-text("OK")',
+                '[class*="search" i] button',
+                '[class*="busca" i] button',
+            ]:
+                try:
+                    btn = target_frame.locator(btn_sel).first
+                    if await btn.is_visible(timeout=500):
+                        await btn.click()
+                        break
+                except Exception:
+                    pass
+
+            # Aguarda resultado ou mensagem de não-encontrado
             try:
                 await page.wait_for_function(
                     """() => {
                         const t = document.body.innerText.toLowerCase();
                         return t.includes('bagulho') || t.includes('volumoso')
                             || t.includes('não encontrado') || t.includes('nao encontrado')
-                            || t.includes('sem resultado');
+                            || t.includes('sem resultado') || t.includes('nenhum resultado');
                     }""",
                     timeout=int(min(timeout, 15) * 1000),
                 )
             except Exception:
                 pass
+
+            # Aguarda um pouco mais para renderização completa
+            await page.wait_for_timeout(1000)
 
             body = await page.locator("body").inner_text()
             result = _parse_catabagulho_resultado(body)
@@ -223,22 +257,60 @@ def _parse_catabagulho_resultado(body_text: str) -> dict[str, Any]:
     or
         "Cata-Bagulho: Quarta | 7h às 15h"
 
-    Returns {"dias": [...], "horario": "..."} or {}.
+    Returns {"dias": [...], "horario": "...", "proximo": {"dia": N, "nome": "..."}} or {}.
     """
+    from datetime import datetime, timezone, timedelta
+
+    # Mapa número → nome do dia (ISO: 1=segunda … 7=domingo)
+    NUM_PARA_DIA = {
+        1: "Segunda-feira", 2: "Terça-feira", 3: "Quarta-feira",
+        4: "Quinta-feira",  5: "Sexta-feira", 6: "Sábado", 7: "Domingo",
+    }
+
     lines = body_text.splitlines()
     for i, line in enumerate(lines):
         low = line.lower()
         if "bagulho" not in low and "volumoso" not in low:
             continue
 
-        # Gather this line + the next 2 for context
-        bloco = " ".join(lines[i : i + 3])
+        # Reúne essa linha + as 3 seguintes para contexto
+        bloco = " ".join(lines[i : i + 4])
 
-        dias = parse_dias(bloco)        # reuse existing parser
-        horario = parse_horario(bloco)  # reuse existing parser
+        dias    = parse_dias(bloco)        # type: ignore[name-defined]  # reusa parser existente
+        horario = parse_horario(bloco)     # type: ignore[name-defined]  # reusa parser existente
 
-        if dias:
-            return {"dias": sorted(dias), "horario": horario}
+        # Se parse_dias não encontrou, tenta no bloco expandido (até 6 linhas)
+        if not dias:
+            bloco_ext = " ".join(lines[max(0, i-1) : i + 6])
+            dias    = parse_dias(bloco_ext)    # type: ignore[name-defined]
+            horario = parse_horario(bloco_ext) or horario  # type: ignore[name-defined]
+
+        if not dias:
+            continue
+
+        dias_sorted = sorted(dias)
+
+        # ── Calcula o próximo dia de cata-bagulho a partir de hoje (SP) ──
+        TZ_SP = timezone(timedelta(hours=-3))
+        hoje_iso = datetime.now(TZ_SP).isoweekday()   # 1=seg … 7=dom
+
+        proximo_dia = None
+        # Procura o próximo dia >= hoje; se nenhum, pega o primeiro da semana seguinte
+        for d in sorted(dias_sorted):
+            if d >= hoje_iso:
+                proximo_dia = d
+                break
+        if proximo_dia is None:
+            proximo_dia = dias_sorted[0]   # volta para o início da semana
+
+        return {
+            "dias":    dias_sorted,
+            "horario": horario or "",
+            "proximo": {
+                "dia":  proximo_dia,
+                "nome": NUM_PARA_DIA.get(proximo_dia, ""),
+            },
+        }
 
     return {}
 
@@ -390,25 +462,39 @@ async def extrair_resultados(page, body_text: str, cep: str) -> dict[str, Any]: 
                 continue
 
             # ── Domiciliar ───────────────────────────────────────────────
+            # Só adiciona o dia se a célula TEM coleta E tem horário definido
             if _celula_tem_coleta(col_comum) and dia_num not in dias_comum:  # type: ignore[name-defined]
-                dias_comum.append(dia_num)
                 h = parse_horario(col_comum)   # type: ignore[name-defined]
-                if h and h not in horarios_comum:
-                    horarios_comum.append(h)
+                # Exige horário preenchido para confirmar que há coleta nesse dia
+                if h:
+                    dias_comum.append(dia_num)
+                    if h not in horarios_comum:
+                        horarios_comum.append(h)
+                else:
+                    # Aceita sem horário só se a célula tiver texto explícito de coleta
+                    col_txt = col_comum.strip().lower()
+                    if col_txt and col_txt not in ("-", "–", "—", "x", "não", "nao", ""):
+                        dias_comum.append(dia_num)
 
             # ── Seletiva ─────────────────────────────────────────────────
             if _celula_tem_coleta(col_recic) and dia_num not in dias_reciclavel:  # type: ignore[name-defined]
-                dias_reciclavel.append(dia_num)
                 h = parse_horario(col_recic)   # type: ignore[name-defined]
-                if h and h not in horarios_reciclavel:
-                    horarios_reciclavel.append(h)
+                if h:
+                    dias_reciclavel.append(dia_num)
+                    if h not in horarios_reciclavel:
+                        horarios_reciclavel.append(h)
+                else:
+                    col_txt = col_recic.strip().lower()
+                    if col_txt and col_txt not in ("-", "–", "—", "x", "não", "nao", ""):
+                        dias_reciclavel.append(dia_num)
 
-            # ── Cata-Bagulho (inline column, if table has it) ────────────
+            # ── Cata-Bagulho (inline column, se a tabela tiver essa coluna) ──
             if col_catab and _celula_tem_coleta(col_catab) and dia_num not in catab_dias:  # type: ignore[name-defined]
-                catab_dias.append(dia_num)
                 h = parse_horario(col_catab)   # type: ignore[name-defined]
-                if h and h not in catab_horarios:
-                    catab_horarios.append(h)
+                if h:
+                    catab_dias.append(dia_num)
+                    if h not in catab_horarios:
+                        catab_horarios.append(h)
 
         out["comum"] = {
             "dias":    sorted(dias_comum),
@@ -481,6 +567,7 @@ def construir_registro_saida(dados: dict[str, Any]) -> dict[str, Any] | None:
         record["catabagulho"] = {
             "dias":    catabagulho.get("dias", []),
             "horario": catabagulho.get("horario", ""),
+            "proximo": catabagulho.get("proximo", {}),
         }
 
     return record
@@ -568,18 +655,23 @@ extrair_resultados  • Detects header columns dynamically (idx_comum, idx_recic
                     • Tries raw rotulo, accent-stripped, and first-word-only forms
                     • Captures logradouro, bairro, distrito metadata
                     • Optionally captures inline cata-bagulho column
+                    • FIX: só adiciona o dia na lista se tiver horário confirmado
+                      (evita aparecer todos os 7 dias quando a célula está vazia)
 
 construir_registro  • Adds "rua" field
 saida               • Adds "catabagulho" field (from dedicated lookup or inline)
+                    • FIX: propaga campo "proximo" do catabagulho para o JSON
 
 worker              • After main scrape, calls buscar_catabagulho()
                     • ViaCEP enrichment no longer overwrites scraper data
 
-buscar_catabagulho  NEW — opens per-concessionária saclimpeza2.com.br app,
-                    searches by CEP, extracts cata-bagulho row
+buscar_catabagulho  FIX — melhor busca do input (placeholder case-insensitive),
+                    CEP sem hífen no primeiro attempt, delay extra pós-Enter,
+                    tentativa de clicar botão de busca, bloco de texto expandido
 
-_parse_catabagulho  NEW — extracts days/horário from cata-bagulho result text
-_resultado
+_parse_catabagulho  FIX — bloco de contexto ampliado (4 linhas + fallback 6),
+_resultado          fallback de parse_dias em bloco estendido, campo "proximo"
+                    calculado com base no dia atual (fuso SP), nome do dia incluído
 
 CATABAGULHO_URL_MAP NEW — maps subprefeitura name → lookup URL
 _norm_subpref       NEW — normalise subprefeitura name for dict lookup
